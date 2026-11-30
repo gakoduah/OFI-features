@@ -1,7 +1,9 @@
-"""Post-trade TCA report: turns a fills file into a self-contained HTML report.
+"""Post-trade TCA report: turns a fills file into a self-contained HTML report, and
+optionally stores the fills in a SQLite database and exports an Excel workbook.
 
 Usage:
     python -m ofi_lab.report --fills fills.csv --out tca_report.html [--group strategy]
+                             [--db tca.sqlite --date 2012-06-21] [--xlsx tca_report.xlsx]
 
 Required columns: order_id, symbol, side (+1 buy / -1 sell), arrival_mid, price, qty,
 mid_at_fill. Optional: liquidity ("passive"/"aggressive"), any grouping column
@@ -56,7 +58,7 @@ def _img(fig) -> str:
 
 
 def _fmt(df: pd.DataFrame) -> str:
-    return df.to_html(float_format=lambda x: f"{x:,.2f}", border=0, classes="t")
+    return df.to_html(float_format=lambda x: f"{round(x, 2) + 0.0:,.2f}", border=0, classes="t")   # + 0.0 avoids "-0.00"
 
 
 def build(fills: pd.DataFrame, group: str | None = None, title: str = "Post-trade TCA report") -> str:
@@ -105,10 +107,22 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--fills", required=True); ap.add_argument("--out", required=True)
     ap.add_argument("--group", default=None); ap.add_argument("--title", default="Post-trade TCA report")
+    ap.add_argument("--db", default=None, help="SQLite file to store the fills in (one load per date)")
+    ap.add_argument("--date", default="unspecified", help="trade date label used in the database")
+    ap.add_argument("--xlsx", default=None, help="also write an Excel workbook")
     a = ap.parse_args(argv)
     f = pd.read_csv(a.fills)
     open(a.out, "w").write(build(f, a.group, a.title))
     print(f"wrote {a.out}")
+    if a.db or a.xlsx:
+        from . import store, excel
+        con = store.connect(a.db or ":memory:")
+        rows = store.ingest(con, f, a.date, a.group)
+        if a.db: print(f"stored {rows} fills for {a.date} in {a.db}")
+        if a.xlsx:
+            excel.export(a.xlsx, store.orders(con, a.date), store.summary(con, a.date, "symbol"),
+                         a.date, group_label=a.group or "symbol", title=a.title)
+            print(f"wrote {a.xlsx}")
 
 
 if __name__ == "__main__":

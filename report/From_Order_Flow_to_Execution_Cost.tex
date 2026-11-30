@@ -39,8 +39,9 @@ direction of the next one-second price move in the one-tick stocks $81$--$82\%$ 
 time. In a replay of the recorded books, Almgren--Chriss schedules trace the expected
 cost--risk frontier, and a policy that uses the forecast to time child orders and to choose
 between resting and crossing the spread lowers implementation shortfall by $15\%$ relative
-to TWAP. The work is delivered as a tested, reproducible Python package with a post-trade
-transaction-cost report.
+to TWAP. The work is delivered as a tested, reproducible Python package whose post-trade
+cost tooling stores fills in a SQL database and reports through HTML, an Excel workbook
+with live formulas and a JSON web API.
 \end{abstract}
 
 
@@ -83,8 +84,9 @@ transaction costs and execution decisions within one dataset and one framework, 
 each result can be read in terms of what it means for a trading desk. It shows, with
 out-of-sample evidence and explicit bounds, that information without value as a
 stand-alone signal can still lower the cost of trades a fund makes for other reasons. And
-it delivers the work as tested, reproducible software, including a post-trade
-transaction-cost report that runs unchanged on live fills. Throughout, I separate
+it delivers the work as tested, reproducible software, including post-trade
+transaction-cost tooling (a report, a SQL store, an Excel workbook and a web API) that
+runs unchanged on live fills. Throughout, I separate
 statistical from economic significance, keep every tuning decision away from the data on
 which results are reported, and report negative results with the same care as positive
 ones.
@@ -94,7 +96,7 @@ checks and the software, and Section~\ref{sec:method} sets out the methods and t
 structural results. Sections~\ref{sec:contemp} to \ref{sec:pred} study price impact and
 predictability, and Section~\ref{sec:tca} measures transaction costs.
 Section~\ref{sec:signal} develops the forecasting model, Section~\ref{sec:exec} studies
-execution, and Section~\ref{sec:tools} presents the reporting tool. Section~\ref{sec:disc}
+execution, and Section~\ref{sec:tools} presents the post-trade tooling. Section~\ref{sec:disc}
 concludes with implications for practice and the limitations of the evidence.
 
 \section{Data, pipeline and software}\label{sec:data}
@@ -139,12 +141,14 @@ placeholder levels, ordered levels, positive sizes, no halts).}
 The work is packaged as a small Python library, \texttt{ofi\_lab}, with modules for
 loading and auditing data, building OFI and a causal one-second feature grid,
 inference (Newey--West, Clark--West, block bootstrap), transaction-cost analysis,
-forecasting, the execution replay simulator, and a TCA reporting tool. Seventeen unit
-tests check the building blocks against hand-computed cases: OFI on constructed books,
-causality and conservation of the feature grid, the exact spread-decomposition
-identity, implementation-shortfall arithmetic, book walking, queue-position fills,
-completion of the adaptive schedules, and input validation in the report tool; the
-simulator also asserts at run time that every order is completed. Every
+forecasting, the execution replay simulator, and post-trade TCA tooling with a SQL
+store, an Excel export and a JSON web API. Twenty-three unit tests check the building
+blocks against hand-computed cases: OFI on constructed books, causality and conservation
+of the feature grid, the exact spread-decomposition identity, implementation-shortfall
+arithmetic, book walking, queue-position fills, completion of the adaptive schedules,
+input validation in the report tool, the database schema and the web API, and agreement
+of the SQL and Excel calculations with the Python reference; the simulator also asserts
+at run time that every order is completed. Every
 number in this report is written to a JSON file by a script, and every figure is
 regenerated from the raw data (Section~\ref{sec:repro}).
 
@@ -730,23 +734,76 @@ shows lowers real taker costs, and it ignores cancellations ahead of resting ord
 real passive fill rates would be higher than the $14$--$18\%$ simulated for the
 forecast-free and forecast-driven passive strategies.
 
-\section{A post-trade TCA reporting tool}\label{sec:tools}
-For daily use, \texttt{python -m ofi\_lab.report --fills fills.csv --group strategy}
-turns any fills file (order id, symbol, side, arrival mid, price, quantity, mid at fill,
-and optionally a liquidity flag and any grouping column) into a self-contained HTML
-report: headline figures, notional-weighted and equal-weighted IS, percentiles, the
-execution/timing decomposition and passive share by group and by symbol, distribution
-and decomposition charts, and an exceptions table of the most expensive orders. The input
-is validated first (required columns, sides, positive quantities and prices, fills far
-from the arrival mid that suggest unit errors, orders with mixed sides), and the report
-refuses to run on bad data. Figure~\ref{fig:report} shows the report generated from the
-simulator's fills; the same command runs unchanged on live fills.
+\section{Post-trade TCA tooling}\label{sec:tools}
+A cost measurement is useful only if it reaches the people who act on it, and they reach
+it in different ways: researchers work in Python, traders and portfolio managers often
+work in spreadsheets, and execution systems exchange data through services. The tooling
+therefore computes implementation shortfall once, with the definitions of
+Section~\ref{sec:exec}, and delivers it through four interfaces that are checked against
+one another.
+
+The first is a report. The command \texttt{python -m ofi\_lab.report} turns any fills
+file (order id, symbol, side, arrival mid, price, quantity, mid at fill, and optionally a
+liquidity flag and any grouping column, such as strategy or broker) into a
+self-contained HTML report: headline figures, notional-weighted and equal-weighted IS,
+percentiles, the execution/timing decomposition and passive share by group and by symbol,
+distribution and decomposition charts, and an exceptions table of the most expensive
+orders (Figure~\ref{fig:report}). The input is validated first (required columns, sides,
+positive quantities and prices, fills far from the arrival mid that suggest unit errors,
+orders with mixed sides), and the tool refuses to run on bad data.
+
+The second is a database. With \texttt{--db tca.sqlite --date 2012-06-21} the fills are
+also written to a SQLite store whose schema enforces the same rules through
+\texttt{CHECK} constraints (sides of $\pm1$, positive prices and quantities) and indexes
+fills by trade date and order. Reloading a date replaces it, so the store accumulates a
+clean history across days. The cost calculation itself is written in SQL: one aggregate
+query computes each parent order's quantity-weighted execution and timing components, and
+a second, built on the first as a common table expression, aggregates orders by strategy,
+symbol or side with notional and equal weights. A desk can therefore query its own
+history directly, for example the trend in a strategy's timing cost over a month, without
+going through Python.
+
+The third is a workbook. With \texttt{--xlsx} the tool writes an Excel file with an
+order-level sheet, a summary sheet, a by-symbol sheet, an exceptions sheet and a sheet of
+definitions. Every statistic on the summary sheet is a live formula over the order sheet
+(\texttt{COUNTIF}, \texttt{SUMIF} and \texttt{AVERAGEIF}, with \texttt{SUMPRODUCT} for
+notional weights), and each order's IS is itself the formula execution $+$ timing. A
+trader who corrects or removes an order sees the summary update without rerunning any
+code. Figure~\ref{fig:excel} shows the summary sheet for the replay; its equal-weighted
+column reproduces Table~\ref{tab:exec}.
+
+The fourth is a web service. \texttt{python -m ofi\_lab.api} starts a small JSON API,
+built on the Python standard library alone, with a health check and two endpoints,
+\texttt{POST /tca/summary} and \texttt{POST /tca/orders}, that accept fills as JSON
+records and return the summary or the order-level table. Malformed input is rejected with
+an explanatory error and oversized requests are refused, and a one-call client function
+lets a notebook or an execution system request the analysis without handling files.
+
+Four implementations of one calculation are a liability if they can drift apart, so a
+check script runs all of them on the $122{,}023$ replay fills of $4{,}560$ orders. The
+order-level IS computed in SQL matches the Python implementation to within
+$1.1\times10^{-14}$ bps, which is floating-point round-off. After LibreOffice recalculates
+the workbook, its formulas reproduce the SQL summary for all twelve strategies to within
+$5\times10^{-15}$, and the API returns the SQL figures exactly. Six unit tests cover the
+same ground on small inputs, including the schema's rejection of malformed rows,
+replacement of a reloaded date and the API's error responses, and the check runs as the
+last step of the pipeline.
 
 \begin{figure}[h]
 \centering
 \includegraphics[width=\textwidth]{outputs/fig20_tca_report.png}
 \caption{Top of the HTML TCA report produced from the replay fills.}
 \label{fig:report}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{outputs/fig_excel_summary.png}
+\caption{Summary sheet of the Excel workbook produced from the replay fills, after
+recalculation in LibreOffice. Every number is a formula over the order-level sheet;
+strategies are ranked by notional-weighted IS, and the equal-weighted column matches
+Table~\ref{tab:exec}.}
+\label{fig:excel}
 \end{figure}
 
 \section{Discussion and conclusion}\label{sec:disc}
@@ -761,9 +818,10 @@ working an order by $15\%$ relative to TWAP. For a fund whose positions are set 
 models, this is where microstructure research earns its keep, together with a measured,
 decomposed view of what each trade costs and why.
 
-These results suggest three practical steps for a trading desk. The reporting tool of
-Section~\ref{sec:tools} can run on live fills every day, tracking how much of each
-strategy's cost comes from execution and how much from timing, by symbol and by venue. The
+These results suggest three practical steps for a trading desk. The tooling of
+Section~\ref{sec:tools} can load live fills into the database every day and send each
+desk its workbook, tracking how much of each strategy's cost comes from execution and how
+much from timing, by symbol and by venue. The
 rest-or-cross policy deserves validation over many days and names, with a queue model
 calibrated to the firm's own passive fills, and a period in shadow mode before any order
 flow is routed through it. And the depth-aware impact model can be re-estimated nightly
@@ -794,14 +852,16 @@ All results are regenerated from the raw LOBSTER files (not redistributed) by
 \texttt{ofi\_rigor.py} and \texttt{structural\_stats.py} (Sections~\ref{sec:contemp}--\ref{sec:pred});
 \texttt{ofi\_advanced.py}, \texttt{tca\_analysis.py} and \texttt{robust.py}
 (Section~\ref{sec:tca}); \texttt{signal\_study.py} (Section~\ref{sec:signal});
-\texttt{execution\_study.py} (Section~\ref{sec:exec}); and the report tool
-(Section~\ref{sec:tools}). Each script writes its numbers to a JSON file in
+\texttt{execution\_study.py} (Section~\ref{sec:exec}); and the report tool, followed by
+\texttt{check\_tooling.py}, which confirms that the Python, SQL, Excel and API results
+agree (Section~\ref{sec:tools}). Each script writes its numbers to a JSON file in
 \texttt{outputs/}. The computation is deterministic: model fits and bootstraps use fixed
 seeds, and the full pipeline runs in a few minutes on a laptop.
 
 \emph{Development note.} The code was written with the help of AI coding assistants.
 The results rest on what can be checked independently: unit tests against hand-computed
-cases, run-time assertions in the simulator, a bit-identical rerun of the whole pipeline
+cases, run-time assertions in the simulator, agreement between four independent
+implementations of the cost calculation, a bit-identical rerun of the whole pipeline
 from a clean copy, and a cross-check of every reported number against the JSON outputs.\par}
 
 \begin{thebibliography}{99}
