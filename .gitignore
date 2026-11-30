@@ -1,6 +1,10 @@
-data/
+/data/
+/xi_data/
+/outputs/
 *.csv
+*.pkl
 __pycache__/
+.pytest_cache/
 *.aux
 *.log
 *.out

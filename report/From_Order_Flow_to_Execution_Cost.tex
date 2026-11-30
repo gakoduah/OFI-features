@@ -1,0 +1,850 @@
+\documentclass[11pt]{article}
+\usepackage[a4paper, margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\hypersetup{colorlinks=true, urlcolor=blue!55!black, linkcolor=blue!55!black,
+            citecolor=blue!55!black}
+\newtheorem{proposition}{Proposition}
+\newtheorem{corollary}{Corollary}
+
+\title{\textbf{From Order Flow to Execution Cost}\\[3pt]
+\large Price Impact, Short-Horizon Forecasting, Transaction-Cost Analysis and\\
+Execution Strategy on Real NASDAQ Order-Book Data}
+\author{Godfred Antwi Koduah\\
+\small Ph.D.\ Student, Financial Mathematics, Florida State University\\
+\small Code, tests and data pipeline:
+\href{https://github.com/gakoduah/OFI-features}{github.com/gakoduah/OFI-features}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent A systematic fund earns its edge through models and gives part of it back
+through execution. This study connects the two on real data: the LOBSTER
+reconstruction of the NASDAQ limit order book for five stocks on 21 June 2012
+($2.1$ million events, ten levels per side). I first establish how order flow imbalance
+(OFI) moves prices: one integrated OFI factor explains $48.5\%$ of one-second AAPL
+price changes, impact is linear and permanent, and its variation through the day
+follows an inverse-depth law that I derive with an explicit error bound. I then
+measure what trading costs, decomposing the effective spread of about $124{,}000$
+executions into realized spread and price impact, and show that a statistically
+robust cross-asset signal breaks even at $0.07$--$0.12$ bps per unit traded, far below
+any execution cost. Turning from alpha to execution, a gradient-boosting model of
+queue imbalance, order flow and cross-asset features forecasts one-second price moves
+out of sample with $R^2$ up to $3.9\%$ and, in the one-tick stocks, the direction of
+the next price change with $81$--$82\%$ accuracy. Finally, a historical replay
+simulator works 380 paired buy and sell orders per strategy through the recorded
+books. Almgren--Chriss schedules, whose optimality I prove, trace the expected
+cost--risk frontier; a policy that uses the forecast to time child orders and to choose
+between resting and crossing the spread, with thresholds set on a separate tuning
+period, lowers implementation shortfall by $0.29$ bps ($15\%$) relative to aggressive
+TWAP and by $0.10$ bps relative to passive TWAP, about an eighth of the gain the same
+policy would achieve with perfect foresight. The analysis ships as a tested Python package with a post-trade TCA
+reporting tool.
+\end{abstract}
+
+\newpage
+\section*{Desk summary}
+\addcontentsline{toc}{section}{Desk summary}
+\textbf{Question.} What does order flow in the limit order book tell a systematic
+trading desk about prices, costs and how to work its orders?
+
+\medskip\noindent\textbf{What I found}
+\begin{enumerate}
+\item \textbf{Order flow explains price formation but barely predicts returns.} One
+integrated OFI factor explains $48.5\%$ of one-second AAPL price changes; lagged own
+OFI explains $0.7\%$ of the next second. Impact is linear, permanent, and largest when
+the book is thin (Sections~\ref{sec:contemp}--\ref{sec:pred}).
+\item \textbf{A significant signal is not a profitable one.} Lagged cross-asset OFI
+improves forecasts for all five stocks ($p<5\times10^{-6}$), but its break-even cost is
+$0.07$--$0.12$ bps per unit traded, an order of magnitude below the measured effective
+half-spreads of $0.77$--$2.02$ bps (Section~\ref{sec:tca}).
+\item \textbf{Costs have a structure the desk can use.} In one-tick stocks liquidity
+providers lose about $1$ bp to adverse selection within five seconds; a depth-aware
+pre-trade model improves impact forecasts for four of five stocks
+(Section~\ref{sec:tca}).
+\item \textbf{Microstructure forecasts are strong where ticks bind.} A walk-forward
+gradient-boosting model predicts the direction of the next one-second price change
+$81$--$82\%$ of the time in INTC and MSFT, driven by queue imbalance
+(Section~\ref{sec:signal}).
+\item \textbf{The forecast pays for itself in execution.} Using it to time child orders
+and to decide when to rest and when to cross saves $0.29$ bps per order against aggressive TWAP and $0.10$
+bps against passive TWAP, statistically significant over 380 paired orders; at $\$1$
+billion of daily traded notional, each $0.1$ bp is about $\$10{,}000$ a day
+(Section~\ref{sec:exec}).
+\item \textbf{Front-loading is cheap insurance.} Almgren--Chriss schedules cut the
+dispersion of shortfall from $6.4$ to $3.6$ bps for $0.06$ bps of expected cost, while
+sweeping the book at arrival costs $1.06$ bps more than TWAP (Section~\ref{sec:exec}).
+\end{enumerate}
+
+\noindent\textbf{What I would do next for a desk}
+\begin{itemize}
+\item Run the TCA report (Section~\ref{sec:tools}) on live fills daily and track the
+execution/timing split by strategy, symbol and venue.
+\item Validate the rest-or-cross policy over many days, add a queue-position model
+calibrated to the firm's own passive fills, and test it in shadow mode before routing
+real flow through it.
+\item Re-estimate the depth-aware impact model nightly and feed it into position
+sizing and the order scheduler.
+\end{itemize}
+
+\newpage
+\tableofcontents
+\newpage
+
+\section{Introduction}
+When a quote is added, cancelled or executed, the price does not move at random:
+it moves in the direction of the net order flow the event represents.
+\emph{Order flow imbalance} measures that pressure from changes in queue sizes and
+prices on both sides of the book, and a large literature identifies it as the
+dominant driver of short-horizon price change \cite{cks2014}. For a systematic,
+market-neutral fund the variable matters three times over: as a potential signal, as
+the mechanism through which its own orders move prices, and as information for
+deciding how to execute trades its models have already chosen.
+
+The study is organized around six research questions:
+\begin{description}
+\item[Q1.] How much of contemporaneous price movement does OFI explain, and does the
+book beyond the touch add information? (Section~\ref{sec:contemp})
+\item[Q2.] Is impact linear, persistent, and consistent with a structural model of the
+book? (Section~\ref{sec:structure})
+\item[Q3.] Does OFI, own or cross-asset, predict returns out of sample?
+(Section~\ref{sec:pred})
+\item[Q4.] What does trading cost, before and after the trade, and is any of the
+predictability economically exploitable? (Section~\ref{sec:tca})
+\item[Q5.] How well can a richer microstructure model forecast short-horizon price
+moves? (Section~\ref{sec:signal})
+\item[Q6.] Can those forecasts lower the cost of executing orders the fund must trade
+anyway? (Section~\ref{sec:exec})
+\end{description}
+Q1--Q3 follow \cite{cks2014,ccz2023}; Q4 uses standard transaction-cost analysis
+\cite{hasbrouck2007,harris2003}; Q5 and Q6 build on the queue-imbalance and optimal
+execution literatures \cite{gould2016,ac2000,cartea2015}. Throughout I separate
+statistical from economic significance, keep every tuning decision out of the test
+data, and report negative results as carefully as positive ones.
+
+\section{Data, pipeline and software}
+\subsection{Data}
+The LOBSTER sample \cite{lobster} reconstructs the NASDAQ limit order book for
+AAPL, AMZN, GOOG, INTC and MSFT on 21 June 2012, from 09:30 to 16:00, to ten
+populated price levels per side. Each stock has a \emph{message} file (time, type,
+order id, size, price, direction) and an \emph{order-book} file whose row $i$ is the
+state of the ten levels immediately after message $i$. Event types distinguish
+submissions (1), cancellations (2, 3), executions of visible orders (4) and executions
+of hidden orders (5).
+
+\subsection{Data-quality checks}
+Every file passes the same audit before any statistic is computed
+(Table~\ref{tab:audit}): message and book files align row for row, timestamps are
+non-decreasing, no book is crossed or locked, no level carries LOBSTER's placeholder
+price, levels are strictly ordered, sizes are positive, and there are no trading halts.
+The audit records two facts used later. AAPL, AMZN and GOOG trade with wide spreads
+(13--30 cents) and populated levels one or two cents apart, while INTC and MSFT are
+one-tick stocks (mean spread $1.23$ cents). Hidden executions are $24$--$35\%$ of
+volume in the high-priced names and $9$--$10\%$ in the one-tick names.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lrrrcc}
+\toprule
+Stock & Events & Executions & Mean spread (\textcent) & Median level gap (\textcent) & All checks \\
+\midrule
+AAPL & 400{,}391 & 34{,}990 & 15.35 & 2.0 & pass \\
+AMZN & 269{,}748 & 11{,}419 & 13.09 & 1.0 & pass \\
+GOOG & 147{,}916 & 11{,}678 & 29.62 & 2.0 & pass \\
+INTC & 624{,}040 & 32{,}483 & 1.23 & 1.0 & pass \\
+MSFT & 668{,}765 & 33{,}414 & 1.23 & 1.0 & pass \\
+\bottomrule
+\end{tabular}
+\caption{Data audit (row alignment, monotone time, no crossed or locked books, no
+placeholder levels, ordered levels, positive sizes, no halts).}
+\label{tab:audit}
+\end{table}
+
+\subsection{Software}
+The work is packaged as a small Python library, \texttt{ofi\_lab}, with modules for
+loading and auditing data, building OFI and a causal one-second feature grid,
+inference (Newey--West, Clark--West, block bootstrap), transaction-cost analysis,
+forecasting, the execution replay simulator, and a TCA reporting tool. Seventeen unit
+tests check the building blocks against hand-computed cases: OFI on constructed books,
+causality and conservation of the feature grid, the exact spread-decomposition
+identity, implementation-shortfall arithmetic, book walking, queue-position fills,
+completion of the adaptive schedules, and input validation in the report tool; the
+simulator also asserts at run time that every order is completed. Every
+number in this report is written to a JSON file by a script, and every figure is
+regenerated from the raw data (Section~\ref{sec:repro}).
+
+\section{Method}
+\subsection{Order flow imbalance}
+Let $(P^b_n, q^b_n)$ and $(P^a_n, q^a_n)$ be the best bid and ask price and size
+after event $n$. Following \cite{cks2014},
+\begin{equation}
+\Delta W^b_n =
+\begin{cases}
+q^b_n, & P^b_n > P^b_{n-1},\\
+q^b_n - q^b_{n-1}, & P^b_n = P^b_{n-1},\\
+-\,q^b_{n-1}, & P^b_n < P^b_{n-1},
+\end{cases}
+\qquad
+\Delta W^a_n =
+\begin{cases}
+q^a_n, & P^a_n < P^a_{n-1},\\
+q^a_n - q^a_{n-1}, & P^a_n = P^a_{n-1},\\
+-\,q^a_{n-1}, & P^a_n > P^a_{n-1},
+\end{cases}
+\end{equation}
+so $\Delta W^b_n$ is the change in resting bid volume at the touch, counting a new or
+vanished level in full. The event imbalance is $e_n=\Delta W^b_n-\Delta W^a_n$ and the
+OFI of a bucket is the sum of its events; net buying pressure gives
+$\mathrm{OFI}>0$. Sections~\ref{sec:contemp}--\ref{sec:tca} use buckets containing at
+least one event (21{,}029 one-second AAPL buckets); Sections~\ref{sec:signal}--\ref{sec:exec}
+use a regular one-second grid in which every feature at time $s$ is computed from
+events up to $s$ only.
+
+\subsection{Multi-level and integrated OFI}
+The same construction at level $m=1,\dots,10$ gives $\mathrm{OFI}^{(m)}$. Following
+\cite{ccz2023}, I standardize the ten series and project them on the leading principal
+component, $\mathrm{OFI}^{\mathrm{int}}=\sum_m w_m\widetilde{\mathrm{OFI}}^{(m)}$, with
+$w$ the leading eigenvector of $\Sigma=\operatorname{Cov}(\widetilde{\mathrm{OFI}})$,
+signed so that its weights are positive on average.
+
+\begin{proposition}[Variance optimality]\label{prop:pca}
+Among unit-norm weight vectors, $w^\top\widetilde{\mathrm{OFI}}$ has maximal variance
+when $w$ is the leading eigenvector of $\Sigma$, and it captures the fraction
+$\lambda_{\max}(\Sigma)/\operatorname{tr}\Sigma$ of total level-OFI variance.
+\end{proposition}
+\begin{proof}
+Write $\Sigma=V\Lambda V^\top$ with $V$ orthogonal and $u=V^\top w$, so $\|u\|=1$ and
+$w^\top\Sigma w=\sum_k\lambda_k u_k^2\le\lambda_{\max}$, with equality when $u$ is the
+corresponding unit vector. Total variance is $\sum_k\lambda_k=\operatorname{tr}\Sigma$.
+\end{proof}
+
+\subsection{A structural model of impact}\label{sec:model}
+Consider a stylized book in which populated price levels are spaced $g$ apart ($g$
+equals the tick $\delta$ when every tick is occupied), every level behind the best holds
+exactly $D$ shares, and the best queue on each side holds between $0$ and $D$ shares.
+
+\begin{proposition}[Linear, depth-scaled impact]\label{prop:impact}
+In the constant-depth book, over any interval
+$\big|\Delta\mathrm{mid}-\frac{g}{2D}\,\mathrm{OFI}\big|<g$. If, in addition, the
+fractional position of the best queues within a level is uniformly distributed and
+independent of the flow, then $\mathbb{E}[\Delta\mathrm{mid}\mid\mathrm{OFI}]
+=\frac{g}{2D}\,\mathrm{OFI}$, so impact is linear with coefficient $\lambda=g/(2D)$.
+\end{proposition}
+\begin{proof}
+Let $W^b_n=\sum_{k\le n}\Delta W^b_k$. By construction $W^b$ changes exactly by the
+resting volume added to or removed from the touch, so with $D$ shares behind the best
+the best bid is a staircase function of $W^b$: it rises one level per $D$ shares added and
+falls one level per $D$ shares removed. Hence $P^b_n-P^b_0=g\,k_n$ with $k_n$ an integer
+and $|k_n-(W^b_n-W^b_0)/D|<1$, i.e.\ $\Delta P^b=g\,\Delta W^b/D+\rho^b$ with
+$|\rho^b|<g$. Added ask volume pushes the best ask down, so
+$\Delta P^a=-g\,\Delta W^a/D+\rho^a$ with $|\rho^a|<g$. Averaging,
+$\Delta\mathrm{mid}=\frac{g}{2D}\mathrm{OFI}+\rho$ with
+$\rho=\tfrac12(\rho^b+\rho^a)$ and $|\rho|<g$. Under the uniform-position assumption
+$\mathbb{E}[\rho^b\mid\mathrm{OFI}]=\mathbb{E}[\rho^a\mid\mathrm{OFI}]=0$.
+\end{proof}
+The proposition predicts that impact is linear in OFI, that $\lambda\propto1/D$, and
+that $\lambda D\approx g/2$.
+
+\subsection{Inference and out-of-sample design}
+I use Newey--West standard errors with Bartlett weights and $L=10$ lags,
+\[
+\widehat{\operatorname{Var}}(\hat\beta)=(X^\top X)^{-1}\Big(\hat\Omega_0+
+\sum_{l=1}^{L}\big(1-\tfrac{l}{L+1}\big)(\hat\Omega_l+\hat\Omega_l^\top)\Big)(X^\top X)^{-1},
+\]
+where $\hat\Omega_l$ is the lag-$l$ autocovariance of the scores. Predictive results
+use chronological splits; forecasting models (Section~\ref{sec:signal}) are evaluated
+walk-forward, and execution policies (Section~\ref{sec:exec}) are tuned on 11:00--12:45
+and tested on 12:45--15:55.
+
+\section{Explanation (Q1)}\label{sec:contemp}
+At one-second buckets best-level OFI explains $R^2=0.301$ of AAPL mid-price changes
+(Figure~\ref{fig:impact}), with $\hat\lambda=4.08\times10^{-3}$ cents per share. The
+Newey--West $t$-statistic is $11.0$ at $L=10$ and stays between $10.3$ and $13.1$ for
+$L\in\{0,5,14,20,40\}$ ($L=14$ is the rule-of-thumb lag). All ten levels raise $R^2$ to
+$0.505$ and one integrated factor recovers $0.485$ (Table~\ref{tab:main}). Each level is
+informative alone (per-level $R^2$ $0.22$--$0.30$) and the leading principal component
+carries $53.7\%$ of level-OFI variance, so the deep-book information is largely
+one-dimensional.
+
+\begin{table}[h]
+\centering
+\begin{tabular}{lcccc}
+\toprule
+Specification & 1s & 5s & 10s & 30s \\
+\midrule
+Best-level OFI & 0.301 & 0.369 & 0.411 & 0.480 \\
+Integrated OFI (1 factor) & 0.485 & 0.624 & 0.647 & 0.707 \\
+Multi-level OFI (10 regressors) & 0.505 & 0.636 & 0.668 & 0.737 \\
+\midrule
+Buckets & 21{,}029 & 4{,}675 & 2{,}338 & 778 \\
+\bottomrule
+\end{tabular}
+\caption{Contemporaneous $R^2$ of AAPL mid-price changes by horizon.}
+\label{tab:main}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.52\textwidth]{outputs/fig1_impact.png}\hfill
+\includegraphics[width=0.46\textwidth]{outputs/fig2_level_r2.png}
+\caption{Left: mid-price change versus best-level OFI (AAPL, one-second buckets).
+Right: explanatory power of each book level alone.}
+\label{fig:impact}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.52\textwidth]{outputs/fig3_scales.png}\hfill
+\includegraphics[width=0.46\textwidth]{outputs/fig4_pc1.png}
+\caption{Left: explanatory power versus bucket length. Right: integrated-OFI weights.}
+\label{fig:scales}
+\end{figure}
+
+\section{Shape, persistence and structure (Q2)}\label{sec:structure}
+\paragraph{Linearity.} Sorting buckets into quantiles of best-level OFI gives an almost
+straight binned response (Figure~\ref{fig:lin}, left): a linear fit has $R^2=0.94$
+against $0.82$ for a power law (exponent $0.35$), with mild curvature only in the
+extreme bins.
+
+\paragraph{Persistence.} Regressing the cumulative price change from bucket $t$ to
+$t+\ell$ on $\mathrm{OFI}_t$ gives a coefficient rising from $4.1\times10^{-3}$ at
+$\ell=0$ to $5.3\times10^{-3}$ at $\ell=20$ seconds, $131\%$ of the immediate response
+(Figure~\ref{fig:lin}, right). The move does not revert, the signature of information
+rather than inventory pressure; the extra $31\%$ is the small continuation that the
+out-of-sample tests detect as a small positive predictive $R^2$.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.49\textwidth]{outputs/fig5_linearity.png}\hfill
+\includegraphics[width=0.49\textwidth]{outputs/fig6_decay.png}
+\caption{Left: binned impact curve with linear and power fits. Right: cumulative impact
+coefficient by horizon.}
+\label{fig:lin}
+\end{figure}
+
+\paragraph{Intraday variation and the structural test.} In half-hour windows
+$\lambda$ ranges from $2.6\times10^{-3}$ (15:00) to $8.2\times10^{-3}$ (13:30) cents
+per share (Figure~\ref{fig:intraday}). The peak falls in the window with the thinnest
+book ($119$ shares at the touch against a day average of $151$). Across the 13 windows
+$\hat\lambda$ and $1/\bar D$ correlate at $0.67$ ($t=3.03$, 11 degrees of freedom,
+$p=0.011$); with 13 windows the strength is imprecise (bootstrap $95\%$ interval
+$[0.02,0.90]$), though the sign is not. The level also fits: with $D=151$ and $g$
+between one tick and AAPL's median level gap of two cents, the model predicts
+$3.3$--$6.6\times10^{-3}$, and the full-day estimate of $4.1\times10^{-3}$ lies inside;
+equivalently, the average $\hat\lambda\bar D=0.71$ implies an effective level spacing of
+$1.42$ cents. The coefficient is also stable on average: $4.13\times10^{-3}$ in the
+morning half and $4.03\times10^{-3}$ in the afternoon half.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.49\textwidth]{outputs/fig7_intraday.png}\hfill
+\includegraphics[width=0.49\textwidth]{outputs/fig12_structural.png}
+\caption{Left: intraday impact coefficient. Right: impact versus inverse depth across
+the 13 half-hour windows, as Proposition~\ref{prop:impact} predicts.}
+\label{fig:intraday}
+\end{figure}
+
+\section{Prediction from order flow (Q3)}\label{sec:pred}
+\paragraph{Own order flow.} Current OFI forecasts the next bucket's price change with
+out-of-sample $R^2=0.0071$ (best level) and $0.0070$ (integrated); defining the target
+from the end of bucket $t$ to the end of $t+h$ gives $0.006$, $0.005$, $0.003$ and $0.002$
+for $h=1,2,5,10$ seconds (Figure~\ref{fig:predh}). The two one-second figures differ only
+because the targets differ. Own order flow is impounded within the second.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.48\textwidth]{outputs/fig8_pred_horizon.png}
+\caption{Out-of-sample predictive $R^2$ of integrated OFI by horizon (AAPL).}
+\label{fig:predh}
+\end{figure}
+
+\paragraph{Cross-asset order flow.} On the $11{,}782$ one-second buckets common to all
+five stocks, with standardized series, the contemporaneous cross-impact matrix
+$\Lambda$ in $r^{(i)}=\alpha_i+\sum_j\Lambda_{ij}\mathrm{OFI}^{(j)}+\varepsilon^{(i)}$
+is strongly diagonal (Figure~\ref{fig:xi}): own coefficients run from $0.64$ (AMZN) to
+$0.94$ (MSFT) and every off-diagonal entry is below $0.05$; cross terms add at most
+$0.009$ to $R^2$ (Table~\ref{tab:xi}). They are small but not zero: a joint HAC Wald
+test of the four cross coefficients rejects for AAPL ($\chi^2_4=47.1$), AMZN ($20.3$)
+and marginally GOOG ($9.8$, $p=0.04$), but not INTC ($7.0$, $p=0.14$) or MSFT ($4.5$,
+$p=0.34$).
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lccccc}
+\toprule
+& \multicolumn{2}{c}{Contemporaneous $R^2$} & \multicolumn{2}{c}{Out-of-sample $R^2$ (next bucket)} & Clark--West \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}
+Stock & Own OFI & All OFI & Own lagged OFI & All lagged OFI & HAC stat. \\
+\midrule
+AAPL & 0.547 & 0.556 & 0.0047 & 0.0086 & 5.05 \\
+AMZN & 0.454 & 0.462 & 0.0051 & 0.0120 & 6.08 \\
+GOOG & 0.442 & 0.443 & 0.0068 & 0.0108 & 4.45 \\
+INTC & 0.852 & 0.853 & $-0.0001$ & 0.0099 & 4.85 \\
+MSFT & 0.891 & 0.891 & $-0.0000$ & 0.0106 & 7.32 \\
+\bottomrule
+\end{tabular}
+\caption{Cross-asset results. One-sided Clark--West $p<5\times10^{-6}$ for every stock.}
+\label{tab:xi}
+\end{table}
+
+Out of sample, lagged own OFI forecasts nothing for INTC and MSFT, but lagged OFI of
+all five stocks lifts predictive $R^2$ to about $1\%$ for every name, in line with the multi-day
+evidence of \cite{ccz2023}. Because the larger
+model nests the smaller, I use the Clark--West adjusted loss differential \cite{cw2007},
+$f_\tau=(e^{(1)}_\tau)^2-[(e^{(2)}_\tau)^2-(\hat y^{(1)}_\tau-\hat y^{(2)}_\tau)^2]$, with
+a Newey--West standard error. The statistics range from $4.45$ to $7.32$, and from $4.40$
+to $7.49$ with iid errors. The lead--lag cross-correlation locates the effect
+(Figure~\ref{fig:leadlag}): own-asset correlation is a near-symmetric spike at lag zero
+($0.79$), while cross-asset correlation ($0.21$ at lag zero) has a heavier positive-lag
+tail ($0.053$, $0.032$, $0.017$ at $+1,+2,+3$ s against $0.049$, $0.022$, $0.013$ at the
+negative lags). A single market mode explains $36\%$ of the return covariance
+(eigenvalues $1.81$, $0.86$, $0.82$, $0.79$, $0.71$).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.52\textwidth]{outputs/fig9_xi_matrix.png}\hfill
+\includegraphics[width=0.46\textwidth]{outputs/fig10_xi_r2.png}
+\caption{Left: contemporaneous cross-impact matrix (rows: affected stock). Right: own
+versus all-asset contemporaneous $R^2$.}
+\label{fig:xi}
+\end{figure}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.52\textwidth]{outputs/fig13_leadlag.png}\hfill
+\includegraphics[width=0.46\textwidth]{outputs/fig14_spectrum.png}
+\caption{Left: lead--lag cross-correlation, own versus cross-asset. Right: eigenvalues
+of the return correlation matrix.}
+\label{fig:leadlag}
+\end{figure}
+
+\section{Transaction-cost analysis (Q4)}\label{sec:tca}
+\subsection{Post-trade decomposition}
+LOBSTER records the side of the resting order in each execution, so trade direction is
+exact ($d=+1$ for a fill against a resting sell). A marketable order that walks several
+resting orders produces several fills with one timestamp; each is benchmarked against
+the arrival mid $m_0$ just before the first. With $m_\Delta$ the mid $\Delta$ seconds
+later, the exact identity
+\begin{equation}
+\underbrace{d\,\tfrac{p-m_0}{m_0}}_{\text{effective}}
+=\underbrace{d\,\tfrac{p-m_\Delta}{m_0}}_{\text{realized}}
++\underbrace{d\,\tfrac{m_\Delta-m_0}{m_0}}_{\text{impact}}
+\end{equation}
+splits what the taker pays into what the liquidity provider keeps and the information
+revealed \cite{hasbrouck2007}. Table~\ref{tab:tca} reports volume-weighted averages
+over all $123{,}981$ executions.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lccccccc}
+\toprule
+& Quoted & Effective & \multicolumn{2}{c}{Realized half-spread} & \multicolumn{2}{c}{Price impact} & Hidden \\
+\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+Stock & half-spread & half-spread & 5s & 30s & 5s & 30s & volume \\
+\midrule
+AAPL & 1.31 & 0.77 & $-0.05$ & $0.00$ & 0.82 & 0.77 & 35\% \\
+AMZN & 2.94 & 2.02 & $-0.27$ & $-1.00$ & 2.29 & 3.03 & 24\% \\
+GOOG & 2.59 & 1.58 & $\phantom{-}0.15$ & $-0.15$ & 1.43 & 1.73 & 30\% \\
+INTC & 2.28 & 1.73 & $-1.10$ & $-1.54$ & 2.83 & 3.28 & 10\% \\
+MSFT & 2.02 & 1.59 & $-0.97$ & $-1.19$ & 2.56 & 2.79 & 9\% \\
+\bottomrule
+\end{tabular}
+\caption{Post-trade cost decomposition (bps, volume-weighted). Quoted half-spread is the
+time average.}
+\label{tab:tca}
+\end{table}
+
+Takers pay $0.4$--$1.0$ bps less than the time-averaged quoted half-spread, consistent
+with hidden and midpoint liquidity and with trading concentrating when spreads are
+narrow. Impact does not revert and grows from five to thirty seconds in four of five
+stocks. In the one-tick names the realized spread is about $-1$ bp at five seconds: the
+half-tick that liquidity providers earn is smaller than the adverse move that follows
+their fills, and with the spread pinned at one tick they cannot widen it to price that
+risk (Figure~\ref{fig:tca}).
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{outputs/fig16_tca.png}
+\caption{Left: five-second decomposition of the effective half-spread. Right: realized
+half-spread by measurement horizon.}
+\label{fig:tca}
+\end{figure}
+
+\subsection{Is the cross-asset predictability exploitable?}
+Each stock's cross-asset forecast, estimated on the first half of the day, sets a $\pm1$
+position for the next bucket in the second half; every unit traded pays the quoted
+half-spread, so a reversal costs two. Gross, the equal-weighted strategy earns $+0.071$
+bps per bucket (HAC $t=11.6$; every stock positive, $t$ between $4.6$ and $8.3$). Net, it
+loses $-1.41$ bps per bucket (Figure~\ref{fig:econ}) because it trades $0.46$--$0.90$
+units per bucket. Its break-even cost of $0.07$--$0.12$ bps per unit is an order of
+magnitude below even the \emph{effective} half-spreads of Table~\ref{tab:tca}. The
+signal is informative but not a stand-alone strategy; Section~\ref{sec:exec} asks
+whether similar information can instead reduce the cost of trades made anyway.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.58\textwidth]{outputs/fig15_economic.png}
+\caption{Out-of-sample cumulative return of the cross-asset signal, gross and net of
+half-spread costs.}
+\label{fig:econ}
+\end{figure}
+
+\subsection{Pre-trade: a depth-scaled impact model}
+Proposition~\ref{prop:impact} suggests modelling the price move caused by flow $Q$ as
+$\kappa Q/D$, with $D$ known before trading. Fitted before 12:45 and evaluated after
+(Table~\ref{tab:pre}), scaling by the prior five-minute average depth improves
+out-of-sample $R^2$ for four of five stocks, from $0.17$ to $0.70$ for INTC, while scaling
+by instantaneous depth fails for the thin-book names, where a momentarily tiny queue
+produces extreme forecasts. The lesson for a pre-trade model is to condition impact on a
+smoothed estimate of depth. GOOG, the thinnest and widest book, is the exception.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lccc}
+\toprule
+Stock & Constant $\lambda$ & $\lambda\propto1/D$ (instantaneous) & $\lambda\propto1/D$ (5-min average) \\
+\midrule
+AAPL & 0.375 & 0.185 & \textbf{0.394} \\
+AMZN & 0.232 & $-0.194$ & \textbf{0.284} \\
+GOOG & \textbf{0.278} & $-0.918$ & 0.266 \\
+INTC & 0.166 & 0.678 & \textbf{0.705} \\
+MSFT & 0.554 & 0.775 & \textbf{0.783} \\
+\bottomrule
+\end{tabular}
+\caption{Out-of-sample $R^2$ of one-second price change for three impact models.}
+\label{tab:pre}
+\end{table}
+
+\section{A short-horizon forecasting model (Q5)}\label{sec:signal}
+\subsection{Features, models and evaluation}
+On the regular one-second grid each stock has 20 own features and 12 cross-asset
+features, all computed from information available at time $s$:
+\begin{itemize}
+\item \emph{queue and depth imbalance}, $(q^b-q^a)/(q^b+q^a)$ at the touch and over five
+levels, the best-known predictor of the next mid-price move \cite{gould2016};
+\item \emph{own order flow}: OFI at levels 1, 2, 3, 5, 10 and beyond the touch, signed
+executed volume, and 5- and 30-second sums, all scaled by recent depth;
+\item \emph{returns and volatility} over 1, 5 and 30 seconds; \emph{spread, depth and time
+of day};
+\item \emph{cross-asset}: the other four stocks' OFI, return and 5-second OFI.
+\end{itemize}
+The target is the mid-price change over the next $h=1$ or $10$ seconds in bps. Three
+models are compared: OLS on depth-scaled level-one OFI (the analogue of the
+Section~\ref{sec:pred} baseline on the regular grid), ridge
+regression on all features, and gradient-boosted trees (scikit-learn
+\texttt{HistGradientBoosting}). Training targets are winsorized at the $0.5\%$ and
+$99.5\%$ points. Evaluation is walk-forward: for each 30-minute block from 11:00 to
+16:00 the models are refitted on all earlier data whose target window ends before the
+block starts, so no training target overlaps the test block. A first run with a less
+regularized boosting configuration overfit at ten seconds. I then chose between the two
+configurations on a morning-only validation split (train before 11:30, validate
+11:30--12:45), where the more regularized one (depth 3, 200 trees, learning rate $0.03$,
+at least 500 observations per leaf) was better at both horizons; it is used for every
+result below.
+
+\subsection{Results}
+At one second the gradient-boosting model beats the OFI baseline in every stock
+(Table~\ref{tab:signal}, Figure~\ref{fig:signal}): out-of-sample $R^2$ rises from
+$0.1$--$0.3\%$ to $1.3$--$3.9\%$, and in the one-tick stocks it predicts the direction of
+the next non-zero price change $81$--$82\%$ of the time, and $93$--$96\%$ for its most
+confident fifth of forecasts. At ten seconds predictability survives only in part: the
+one-tick names keep $R^2$ of $1.3$--$3.7\%$ and directional accuracy of $62$--$70\%$,
+while for the high-priced names $R^2$ is slightly negative even though the information
+coefficient stays positive ($0.07$--$0.10$): the forecasts rank outcomes correctly but
+are too noisy in magnitude to reduce squared error. Ridge does better than boosting for
+INTC and MSFT at ten seconds; I keep boosting as the single pre-specified model rather
+than choosing per stock after seeing test results.
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{3}{c}{1-second horizon} & \multicolumn{3}{c}{10-second horizon} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}
+Stock & OFI $R^2$ & GBM $R^2$ & GBM hit rate & OFI $R^2$ & GBM $R^2$ & GBM hit rate \\
+\midrule
+AAPL & 0.31\% & 1.96\% & 57.0\% & $-0.29\%$ & $-0.31\%$ & 52.8\% \\
+AMZN & 0.25\% & 2.42\% & 60.9\% & $-0.56\%$ & $-0.45\%$ & 54.9\% \\
+GOOG & 0.10\% & 1.29\% & 60.2\% & $-0.04\%$ & $-0.25\%$ & 56.1\% \\
+INTC & 0.14\% & 3.86\% & 81.5\% & $-0.01\%$ & 3.68\% & 70.0\% \\
+MSFT & 0.12\% & 3.81\% & 81.5\% & $-0.01\%$ & 1.34\% & 62.4\% \\
+\bottomrule
+\end{tabular}
+\caption{Walk-forward out-of-sample results, 11:00--16:00 (about 18{,}000 test seconds per
+stock). Hit rate: share of non-zero price changes whose sign is predicted correctly.}
+\label{tab:signal}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{outputs/fig17_signal.png}
+\caption{Walk-forward out-of-sample $R^2$ by model, at one and ten seconds.}
+\label{fig:signal}
+\end{figure}
+
+\paragraph{What drives the forecast.} Permuting groups of features in the afternoon test
+data (model trained on the morning) shows that the drivers differ with market structure
+(Figure~\ref{fig:importance}). In the one-tick stocks queue imbalance dominates:
+scrambling it removes $7.9$--$9.4$ points of ten-second $R^2$. When the tick binds, the
+relative length of the two queues is the best guide to which side will be depleted
+first. In AAPL and AMZN, own order flow and recent returns matter most; GOOG relies on
+cross-asset flow, consistent with the lead--lag result of Section~\ref{sec:pred}.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.72\textwidth]{outputs/fig18_importance.png}
+\caption{Drop in afternoon out-of-sample $R^2$ (ten-second model) when each feature group is
+randomly permuted.}
+\label{fig:importance}
+\end{figure}
+
+\section{Execution (Q6)}\label{sec:exec}
+\subsection{Theory: the Almgren--Chriss schedule}
+A trader must buy or sell $X$ shares over $[0,T]$. Let $x(t)$ be the shares remaining,
+with $x(0)=X$, $x(T)=0$ and trading rate $v=-x'$. For a sale, the unaffected price is
+$S_t=S_0+\sigma W_t$, past trading depresses it by $\gamma(X-x_t)$ (permanent impact),
+and each trade executes at $\tilde S_t=S_t-\gamma(X-x_t)-\eta v_t$ (temporary impact).
+Implementation shortfall is $C=XS_0-\int_0^T\tilde S_t v_t\,dt$.
+
+\begin{proposition}[Cost, risk and the optimal schedule]\label{prop:ac}
+For any deterministic, absolutely continuous schedule with $v\in L^2[0,T]$:
+\begin{enumerate}
+\item[(i)] $C=\tfrac12\gamma X^2+\eta\int_0^T v_t^2\,dt-\sigma\int_0^T x_t\,dW_t$, so
+$\mathbb{E}[C]=\tfrac12\gamma X^2+\eta\int_0^T v_t^2dt$ and
+$\operatorname{Var}[C]=\sigma^2\int_0^T x_t^2dt$.
+\item[(ii)] For risk aversion $\lambda\ge0$, the unique minimizer of
+$\mathbb{E}[C]+\lambda\operatorname{Var}[C]$ is
+\[
+x^*(t)=X\,\frac{\sinh(\kappa(T-t))}{\sinh(\kappa T)},\qquad \kappa=\sqrt{\lambda\sigma^2/\eta},
+\]
+which reduces to TWAP, $x^*(t)=X(1-t/T)$, as $\kappa\to0$.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+(i) Since $\int_0^T v_t\,dt=X$,
+$C=-\sigma\int W_t v_t\,dt+\gamma\int(X-x_t)v_t\,dt+\eta\int v_t^2dt$. First,
+$(X-x_t)v_t=\frac{d}{dt}\tfrac12(X-x_t)^2$, so the permanent term equals
+$\tfrac12\gamma X^2$ for every schedule. Second, because $x$ is deterministic and of
+bounded variation, $d(W_tx_t)=x_t\,dW_t+W_tx'_tdt$, so
+$\int W_tv_t\,dt=-\int W_tx'_tdt=-[W_tx_t]_0^T+\int x_t\,dW_t=\int x_t\,dW_t$, using
+$x_T=0$ and $W_0=0$. The moments follow from $\mathbb{E}\int x\,dW=0$ and the It\^o
+isometry. (ii) Up to a constant the objective is
+$J[x]=\int_0^T(\eta\,x'^2+\lambda\sigma^2x^2)\,dt$. The Euler--Lagrange equation
+$\eta x''=\lambda\sigma^2x$ with the boundary conditions has the stated solution. For any
+admissible perturbation $h$ with $h(0)=h(T)=0$,
+$J[x^*+h]-J[x^*]=\int(\eta h'^2+\lambda\sigma^2h^2)\,dt
++2\int(\eta x^{*\prime}h'+\lambda\sigma^2x^*h)\,dt$, and integrating the last term by parts
+gives $2\int(\lambda\sigma^2x^*-\eta x^{*\prime\prime})h\,dt=0$. Hence
+$J[x^*+h]\ge J[x^*]$, with equality only if $h\equiv0$. The limit follows from
+$\sinh(\kappa u)/\sinh(\kappa T)\to u/T$.
+\end{proof}
+
+\begin{corollary}\label{cor:perm}
+The identity $\gamma\int_0^T(X-x_t)v_t\,dt=\tfrac12\gamma X^2$ holds path by path,
+for any trading path that completes the order, adaptive or not. Linear permanent impact
+therefore adds the same cost to every strategy that trades the same quantity, and
+omitting it, as a replay in which our orders do not move the recorded book must, does
+not change the ranking of strategies through that channel.
+\end{corollary}
+
+\subsection{Replay simulator and design}
+The simulator executes child orders against the recorded books. A marketable order walks
+the visible levels prevailing at the decision time. A passive order joins the back of the
+queue at the best bid (ask) and is filled once the volume executed at its price exceeds
+the queue that was ahead of it, or immediately if a later trade prints through its price;
+cancellations ahead of it are ignored, which makes passive fills conservative, and any
+remainder crosses the spread at the end of the slot. Decisions use information up to
+the decision time and execute against the book prevailing at that time (zero latency).
+Each parent order is $5\%$ of the stock's median five-minute volume between 09:30 and
+11:00 (from 330 GOOG to 6{,}240 MSFT shares), worked over five minutes in thirty
+ten-second slots. At every start time one buy and one sell
+are simulated; for any side-independent schedule the timing components of the pair cancel
+exactly, so differences between strategies are not driven by the day's drift. Strategies:
+\begin{itemize}
+\item \emph{sweep at arrival}; \emph{TWAP} with marketable children;
+\emph{Almgren--Chriss} with $\kappa T\in\{1,2,3,5\}$;
+\item \emph{passive TWAP}: rest each child, cross the remainder at the end of the slot;
+\item \emph{signal timing}: send two children when the forecast predicts an adverse move
+larger than $\theta$ half-spreads, none when it predicts a favourable one, otherwise one,
+always finishing on time;
+\item \emph{signal passive/aggressive}: cross immediately when the forecast adverse move
+exceeds $\kappa$ half-spreads, otherwise rest; and the two rules combined;
+\item \emph{oracle} versions of the passive/aggressive and combined rules, which use the
+realized ten-second price move instead of the forecast: upper bounds on what any forecast
+could achieve with these rules.
+\end{itemize}
+Forecasts are the walk-forward ten-second predictions of Section~\ref{sec:signal}, so
+they are out of sample throughout. The thresholds were chosen on the tuning period
+11:00--12:45 (21 windows) from a grid of six values, giving $\theta=0.1$ and $\kappa=0.3$;
+the test period 12:45--15:55 has 38 windows, or $380$ orders per strategy. Implementation
+shortfall (IS) is measured against the arrival mid and split exactly into an execution
+component (fill price against the mid at the fill) and a timing component (mid at the
+fill against the arrival mid). Confidence intervals resample whole windows (block
+bootstrap).
+
+\subsection{Results}
+\paragraph{The cost--risk frontier.} The Almgren--Chriss schedules trace the trade-off
+the theory predicts (Figure~\ref{fig:exec}, left; Table~\ref{tab:exec}). Moving from
+TWAP to $\kappa T=5$ cuts the standard deviation of IS from $6.35$ to $3.56$ bps for
+an expected cost of only $0.06$ bps ($95\%$ interval $0.03$--$0.09$). Children of this
+size are larger than the opposite touch in at most a quarter of slots (AAPL $24\%$,
+AMZN $13\%$, GOOG $11\%$, never in INTC or MSFT), so making them larger adds little
+temporary impact. Sweeping the whole order at arrival removes timing
+risk but walks the book and costs $1.06$ bps more than TWAP. For a risk-averse desk,
+moderate front-loading is cheap insurance.
+
+\paragraph{The value of the forecast.} Resting passively already saves $0.19$ bps
+against aggressive TWAP, and using the forecast saves more (Table~\ref{tab:exec},
+Figure~\ref{fig:exec}, right). Signal timing alone saves $0.12$ bps, entirely through
+the timing component, which turns negative ($-0.12$ bps). The passive/aggressive rule
+saves $0.25$ bps, and combining the two saves $0.29$ bps ($15\%$ of TWAP's cost; $95\%$
+interval $0.25$--$0.33$) and $0.10$ bps relative to passive TWAP ($0.06$--$0.14$). The
+decomposition shows the mechanism. Passive TWAP's resting orders are adversely selected
+(timing $+0.20$ bps): they fill when the price moves through them and go unfilled when
+it runs away. The forecast cuts that cost to $+0.04$ bps by crossing before predictable
+moves. Measured against passive TWAP, the passive/aggressive rule with perfect
+ten-second foresight would save $0.56$ bps and the combined rule $0.83$ bps; the
+forecast-driven versions capture about $12\%$ of each. The combined rule was added after
+the first evaluation, using the separately tuned thresholds without re-tuning, and
+should be read as exploratory; the two single rules were specified in advance. The gain over passive TWAP comes almost
+entirely from the one-tick stocks ($0.19$ bps in INTC, $0.25$ bps in MSFT, at most $0.05$
+bps elsewhere and none in AAPL), exactly where Section~\ref{sec:signal} found strong, queue-driven
+predictability.
+
+\begin{table}[h]
+\centering\small
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{lcccccc}
+\toprule
+Strategy & IS (bps) & s.d. & Execution & Timing & Passive & vs.\ TWAP (95\% CI) \\
+\midrule
+Sweep at arrival & 2.97 & 1.31 & 2.97 & 0.00 & 0\% & $+1.06$ $(+0.91,+1.21)$ \\
+TWAP, aggressive & 1.91 & 6.35 & 1.91 & 0.00 & 0\% & -- \\
+Almgren--Chriss, $\kappa T=3$ & 1.93 & 4.52 & 1.93 & 0.00 & 0\% & $+0.02$ $(+0.01,+0.04)$ \\
+Almgren--Chriss, $\kappa T=5$ & 1.96 & 3.56 & 1.96 & 0.00 & 0\% & $+0.06$ $(+0.03,+0.09)$ \\
+TWAP, passive & 1.72 & 6.67 & 1.52 & 0.20 & 18\% & $-0.19$ $(-0.22,-0.15)$ \\
+Signal timing & 1.79 & 6.21 & 1.91 & $-0.12$ & 0\% & $-0.12$ $(-0.14,-0.09)$ \\
+Signal passive/aggressive & 1.66 & 6.62 & 1.54 & 0.12 & 16\% & $-0.25$ $(-0.28,-0.22)$ \\
+Signal timing + pass./aggr. & 1.62 & 6.48 & 1.58 & 0.04 & 14\% & $-0.29$ $(-0.33,-0.25)$ \\
+\midrule
+Oracle passive/aggressive & 1.16 & 6.52 & 1.53 & $-0.37$ & 16\% & $-0.74$ $(-0.79,-0.70)$ \\
+Oracle timing + pass./aggr. & 0.89 & 6.38 & 1.68 & $-0.79$ & 10\% & $-1.02$ $(-1.08,-0.95)$ \\
+\bottomrule
+\end{tabular}
+\caption{Implementation shortfall on the test period (380 orders per strategy; equal-weighted
+means). Execution + timing = IS. Passive: share of quantity filled passively.}
+\label{tab:exec}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{outputs/fig19_execution.png}
+\caption{Left: cost--risk frontier of Almgren--Chriss schedules in the replay. Right:
+saving per order relative to aggressive TWAP, with $95\%$ block-bootstrap intervals.}
+\label{fig:exec}
+\end{figure}
+
+\paragraph{Robustness.} On the test period, smaller thresholds than those chosen would
+have done slightly better ($\kappa=0.1$ saves $0.10$ bps against passive TWAP, against
+$0.06$ at the chosen $\kappa=0.3$), and the savings shrink smoothly towards zero as the
+thresholds rise. The chosen values are therefore not test-optimal, which is reassuring:
+the result does not depend on a lucky threshold. The replay is conservative in two
+further ways. It cannot use hidden liquidity inside the spread, which Table~\ref{tab:tca}
+shows lowers real taker costs, and it ignores cancellations ahead of resting orders, so
+real passive fill rates would be higher than the $14$--$18\%$ simulated for the
+forecast-free and forecast-driven passive strategies.
+
+\section{A post-trade TCA reporting tool}\label{sec:tools}
+For daily use, \texttt{python -m ofi\_lab.report --fills fills.csv --group strategy}
+turns any fills file (order id, symbol, side, arrival mid, price, quantity, mid at fill,
+and optionally a liquidity flag and any grouping column) into a self-contained HTML
+report: headline figures, notional-weighted and equal-weighted IS, percentiles, the
+execution/timing decomposition and passive share by group and by symbol, distribution
+and decomposition charts, and an exceptions table of the most expensive orders. The input
+is validated first (required columns, sides, positive quantities and prices, fills far
+from the arrival mid that suggest unit errors, orders with mixed sides), and the report
+refuses to run on bad data. Figure~\ref{fig:report} shows the report generated from the
+simulator's fills; the same command runs unchanged on live fills.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\textwidth]{outputs/fig20_tca_report.png}
+\caption{Top of the HTML TCA report produced from the replay fills.}
+\label{fig:report}
+\end{figure}
+
+\section{Discussion and limitations}
+The study moves from description to decision. Order flow explains half of short-horizon
+price formation, its impact follows a depth law simple enough to derive, and its
+predictive content, while statistically real, is far too small to trade on its own. The
+same information becomes valuable once the question changes from what to trade to how to
+trade it: a forecast that cannot pay the spread can still decide when paying the spread
+is worth it. For a systematic fund whose positions are set by other models, that is where
+microstructure research earns its keep, together with a measured, decomposed view of what
+each trade costs.
+
+\paragraph{Limitations.} The data cover one trading day, so every magnitude is
+illustrative, and the $\lambda$--depth relationship rests on 13 windows. The data are
+NASDAQ only: order flow, quotes and executions on other venues are unobserved, which may
+understate impact and turn some cross-venue timing into apparent lead--lag. OFI is built
+from the visible book, while hidden liquidity is a third of AAPL's executed volume. The
+replay does not let our orders change the recorded book: Corollary~\ref{cor:perm} shows
+this does not bias schedule comparisons through permanent impact, but the book's
+resilience after our own trades and the information our passive orders reveal are not
+modelled, the passive-fill model is a deliberate simplification of queue dynamics, and
+decisions are assumed to execute with zero latency.
+Several hypotheses are tested on the same day; the main conclusions rest on statistics far
+from their critical values, but marginal results should be read with that in mind. The
+natural next steps are many days and names, venue-level data, and a queue model
+calibrated to the firm's own passive fills.
+
+\section{Reproducibility}\label{sec:repro}
+{\sloppy
+All results are regenerated from the raw LOBSTER files (not redistributed) by
+\texttt{run\_all.sh}, which runs the unit tests and then, in order,
+\texttt{ofi\_analysis.py}, \texttt{ofi\_extensions.py}, \texttt{xi\_analysis.py},
+\texttt{ofi\_rigor.py} and \texttt{structural\_stats.py} (Sections~\ref{sec:contemp}--\ref{sec:pred});
+\texttt{ofi\_advanced.py}, \texttt{tca\_analysis.py} and \texttt{robust.py}
+(Section~\ref{sec:tca}); \texttt{signal\_study.py} (Section~\ref{sec:signal});
+\texttt{execution\_study.py} (Section~\ref{sec:exec}); and the report tool
+(Section~\ref{sec:tools}). Each script writes its numbers to a JSON file in
+\texttt{outputs/}. The computation is deterministic: model fits and bootstraps use fixed
+seeds, and the full pipeline runs in a few minutes on a laptop.
+
+\emph{Development note.} The code was written with the help of AI coding assistants.
+The results rest on what can be checked independently: unit tests against hand-computed
+cases, run-time assertions in the simulator, a bit-identical rerun of the whole pipeline
+from a clean copy, and a cross-check of every reported number against the JSON outputs.\par}
+
+\begin{thebibliography}{99}
+\bibitem{ac2000} Almgren, R., \& Chriss, N. (2000). Optimal execution of portfolio
+transactions. \textit{Journal of Risk}, 3(2), 5--39.
+\bibitem{cartea2015} Cartea, \'A., Jaimungal, S., \& Penalva, J. (2015).
+\textit{Algorithmic and High-Frequency Trading}. Cambridge University Press.
+\bibitem{cw2007} Clark, T. E., \& West, K. D. (2007). Approximately normal tests
+for equal predictive accuracy in nested models. \textit{Journal of Econometrics},
+138(1), 291--311.
+\bibitem{ccz2023} Cont, R., Cucuringu, M., \& Zhang, C. (2023). Cross-impact of
+order flow imbalance in equity markets. \textit{Quantitative Finance}, 23(10),
+1373--1393.
+\bibitem{cks2014} Cont, R., Kukanov, A., \& Stoikov, S. (2014). The price impact
+of order book events. \textit{Journal of Financial Econometrics}, 12(1), 47--88.
+\bibitem{gould2016} Gould, M. D., \& Bonart, J. (2016). Queue imbalance as a
+one-tick-ahead price predictor in a limit order book. \textit{Market Microstructure and
+Liquidity}, 2(2), 1650006.
+\bibitem{harris2003} Harris, L. (2003). \textit{Trading and Exchanges: Market
+Microstructure for Practitioners}. Oxford University Press.
+\bibitem{hasbrouck2007} Hasbrouck, J. (2007). \textit{Empirical Market
+Microstructure}. Oxford University Press.
+\bibitem{lobster} Huang, R., \& Polak, T. (2011). LOBSTER: Limit Order Book
+Reconstruction System. Sample data, 21 June 2012.
+\end{thebibliography}
+
+\end{document}

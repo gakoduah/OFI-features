@@ -1,130 +1,92 @@
-# Order Flow Imbalance and Price Impact in a Limit Order Book
+# From Order Flow to Execution Cost
 
-A from-scratch study of **Order Flow Imbalance (OFI)** and its relationship to
-price on **real level-10 NASDAQ limit-order-book data**, covering best-level,
-multi-level, and PCA-integrated OFI, with both contemporaneous price-impact
-estimation and an honest out-of-sample predictive test.
+Research and tooling on real NASDAQ limit-order-book data (LOBSTER sample, 21 June 2012:
+AAPL, AMZN, GOOG, INTC, MSFT; 2.1 million events, ten levels per side).
 
----
+The project goes from **price formation** to **trading decisions**:
 
-## What this does
-
-Given the full event-by-event order book for a trading day, the code reconstructs
-order flow imbalance at every book level from first principles and asks:
-
-1. **How much of contemporaneous price movement does OFI explain?** And does the
-   *deep* book add to the top of book?
-2. **Is the relationship robust** across time scales and under serial-correlation-
-   consistent (Newey–West) inference?
-3. **Does OFI predict future returns out of sample**, or only move with price?
-
-## Headline results (AAPL, 2012-06-21, 400,391 events)
-
-| Specification | Contemporaneous R² (1s) |
+| Question | Main result |
 |---|---|
-| Best-level OFI | 0.301 |
-| Integrated OFI (PCA, 1 factor) | 0.485 |
-| Multi-level OFI (10 levels) | 0.505 |
+| How much does order flow imbalance (OFI) explain? | One integrated OFI factor explains 48.5% of one-second AAPL price changes |
+| Is impact structured? | Linear, permanent, and scales with 1/depth, as a model proved in the report predicts (r = 0.67, p = 0.011) |
+| Does OFI predict returns? | Own OFI barely (R² ≈ 0.7%); cross-asset OFI adds a small, highly significant edge (HAC Clark–West 4.5–7.3) |
+| Is that edge tradeable? | No: break-even cost 0.07–0.12 bps per unit vs effective half-spreads of 0.77–2.02 bps |
+| What does trading cost? | Effective spread decomposed into realized spread and impact for 124k executions; liquidity providers in one-tick stocks lose about 1 bp to adverse selection |
+| Can a richer model forecast? | Walk-forward gradient boosting: one-second R² 1.3–3.9%, 81–82% directional accuracy in one-tick stocks (queue-imbalance driven) |
+| Does the forecast lower execution cost? | In a replay of 380 paired orders per strategy, a rest-or-cross policy saves 0.29 bps vs aggressive TWAP and 0.10 bps vs passive TWAP (both significant), about 12% of the gain the same policy would achieve with perfect foresight |
 
-- Explanatory power rises with horizon: multi-level R² = 0.51 (1s) → 0.74 (30s).
-- Price-impact coefficient strongly significant under Newey–West (HAC t ≈ 11).
-- **Out-of-sample predictive R² ≈ 0.007** — near zero. OFI accompanies price
-  formation; it does not forecast it at these horizons. Contemporaneous
-  explanation and prediction are deliberately kept separate.
+The full write-up, with proofs, is in [`report/From_Order_Flow_to_Execution_Cost.pdf`](report/From_Order_Flow_to_Execution_Cost.pdf).
 
-### Deeper analyses (`ofi_extensions.py`)
+## Repository layout
 
-- **Impact is approximately linear** in OFI (binned R² = 0.94, above a power-law
-  fit) — the distinctive property of OFI versus concave trade-size impact.
-- **Impact is permanent**: ≈131% of the immediate move persists after 20s (price
-  keeps drifting in the OFI direction) — information, not transient pressure.
-- **Impact varies intraday**: the coefficient ranges roughly threefold across the
-  session, largest near the open.
-- **No predictability at any horizon**: out-of-sample R² of 0.006 / 0.005 / 0.003 /
-  0.002 at 1 / 2 / 5 / 10 seconds.
+```
+ofi_lab/                 reusable package
+  data.py                LOBSTER loading and data-quality audit
+  features.py            OFI (Cont-Kukanov-Stoikov), causal 1-second feature grid
+  stats.py               OLS, Newey-West, Clark-West, block bootstrap
+  tca.py                 spread decomposition, implementation shortfall
+  signals.py             walk-forward forecasting (OLS / ridge / gradient boosting)
+  execution.py           order-book replay simulator, TWAP / Almgren-Chriss / signal policies
+  report.py              post-trade TCA report generator (HTML)
+tests/                   17 unit tests (pytest)
+scripts/                 one script per section of the report (run in order by run_all.sh)
+  ofi_analysis.py        contemporaneous impact, multi-level and integrated OFI
+  ofi_extensions.py      linearity, persistence, intraday impact, prediction horizons
+  xi_analysis.py         cross-impact across five stocks
+  ofi_rigor.py           structural depth test, HAC Wald, Clark-West
+  structural_stats.py    significance of the depth law
+  ofi_advanced.py        lead-lag, market mode, cost-aware strategy test
+  tca_analysis.py        data audit, post-trade TCA, pre-trade impact models
+  robust.py              HAC robustness, depth-scaled impact models
+  signal_study.py        walk-forward forecasting study
+  execution_study.py     execution replay study
+run_all.sh               regenerates every number and figure (about 3 minutes)
+report/                  LaTeX source, figures and PDF
+```
 
-### Cross-impact across five stocks (`xi_analysis.py`)
+## Quick start
 
-Using all five same-day LOBSTER stocks (AAPL, AMZN, GOOG, INTC, MSFT):
+```bash
+pip install -r requirements.txt
+# download the five LOBSTER level-10 sample files (lobsterdata.com) into xi_data/
+bash run_all.sh            # tests + full pipeline, about 3 minutes; outputs/ holds JSON + figures
+```
 
-- **Own impact dominates:** cross-impact matrix diagonal 0.64–0.94, every
-  off-diagonal below 0.05.
-- **Cross-asset OFI adds almost nothing contemporaneously** (R² uplift ≤ 0.009 over
-  own-OFI).
-- **But it predicts:** lagged cross-asset OFI gives a small, consistent
-  out-of-sample R² (~1%) that **beats own-asset OFI** — and for INTC/MSFT, whose own
-  flow forecasts nothing, it is the *only* source of predictability. A genuine
-  cross-asset lead–lag signal.
+Each script writes its numbers to `outputs/*.json`; a clean rerun reproduces them bit for bit.
 
-Place the five tickers' `message`/`orderbook` CSVs in `data/` and run
-`python3 xi_analysis.py data`.
+## TCA report tool
 
-### Inference and structural tests (`ofi_rigor.py`)
+```bash
+python -m ofi_lab.report --fills fills.csv --out tca_report.html --group strategy
+```
 
-- **Structural law confirmed:** a one-parameter model λ = 1/(2D) (derived in the
-  report) holds in the data — impact correlates 0.67 with 1/depth, λ·D is constant
-  to CV 0.25, and the measured λ (0.0041) matches 1/(2D) = 0.0033.
-- **Cross-impact significance:** Newey–West t-stats and a joint Wald test — cross
-  terms are significant for the large-caps (AAPL χ²₄ = 47) but not the
-  tick-constrained names.
-- **Clark–West nested test:** the cross-asset out-of-sample gain is significant for
-  all five stocks (p < 1e-5).
+Required columns: `order_id, symbol, side (+1/-1), arrival_mid, price, qty, mid_at_fill`
+(optional: `liquidity`, any grouping column). The input is validated before the report is
+built. The report shows implementation shortfall (notional- and equal-weighted, percentiles),
+its split into execution and timing cost, passive share, results by group and symbol, and
+the most expensive orders.
 
-### Advanced analyses (`ofi_advanced.py`)
+## Execution simulator in brief
 
-- **Lead–lag:** own impact is an instantaneous symmetric spike (corr 0.79 at lag 0);
-  cross-asset OFI has a predictive 1–3s positive-lag tail — the source of the
-  cross-asset predictability.
-- **Spectral structure:** the return cross-section is dominated by one market mode
-  (36% of variance).
-- **Economic significance (honest):** the cross-asset signal is reliably positive
-  gross (+0.07 bps/bucket) but loses to realistic half-spread costs
-  (−0.67 bps/bucket) — informative, not tradeable at 1s. Research-vs-P&L gap made
-  explicit.
-- **Stability:** own-impact coefficient steady morning→afternoon (within 3%).
+Marketable child orders walk the recorded book. Passive orders join the back of the queue
+and fill only after the queue ahead of them has traded (cancellations ahead are ignored,
+which is conservative) or on a trade-through. Every start time has one buy and one sell, so
+market drift cancels from strategy comparisons. Thresholds are tuned on 11:00–12:45 and
+evaluated on 12:45–15:55 with walk-forward forecasts.
 
-See `report.pdf` for the full write-up (derivations, methodology, figures, and the
-embedded source code).
+## Limitations
 
-## Method
+One trading day; NASDAQ only; visible book only; the replay does not let our orders alter
+the recorded book (permanent impact does not affect schedule comparisons, as shown in the
+report, but book resilience is not modelled). See the report's discussion section.
 
-- **OFI** per event from changes in quoted price/size on each side of the book
-  (Cont, Kukanov & Stoikov, 2014), summed into fixed time buckets.
-- **Multi-level / integrated OFI** across all ten levels; the integrated factor is
-  the first principal component of the standardized level OFIs (after Cont,
-  Cucuringu & Zhang, 2023).
-- **Price impact**: OLS of mid-price change on OFI with Newey–West standard errors.
-- **Prediction**: lagged OFI → next-bucket return, trained on the first half of the
-  day and evaluated on the held-out second half (chronological, no look-ahead).
+## How this was built
+
+The code was written with the help of AI coding assistants. The results rest on what can be
+checked independently: unit tests against hand-computed cases, run-time assertions in the
+simulator, a bit-identical rerun of the whole pipeline from a clean copy, and a cross-check of
+every number in the report against the JSON outputs.
 
 ## Data
 
-Real NASDAQ order-book data from the public **LOBSTER** sample (AAPL, 2012-06-21,
-level 10). The data is **not redistributed** in this repository; download the
-sample from [lobsterdata.com](https://lobsterdata.com) and place the two files in
-`data/` as `msg.csv` (message file) and `book.csv` (order-book file).
-
-## Usage
-
-```bash
-pip install numpy pandas matplotlib
-python3 ofi_analysis.py data
-```
-
-Outputs (figures + `summary.json`) are written to `outputs/`.
-
-## Scope
-
-Single asset, single day — enough to establish the OFI–price-impact relationship
-rigorously and to separate contemporaneous explanation from out-of-sample
-prediction. The multi-asset **cross-impact** extension (how one asset's order flow
-moves another's price) needs synchronized multi-ticker data and is the natural next
-step.
-
-## References
-
-- Cont, R., Kukanov, A., & Stoikov, S. (2014). The price impact of order book
-  events. *Journal of Financial Econometrics*, 12(1), 47–88.
-- Cont, R., Cucuringu, M., & Zhang, C. (2023). Cross-impact of order flow imbalance
-  in equity markets. *Quantitative Finance*, 23(10), 1373–1393.
-- LOBSTER: Limit Order Book System. Sample data, AAPL 2012-06-21.
+LOBSTER sample files (Huang & Polak, lobsterdata.com) are not redistributed here.
