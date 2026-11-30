@@ -21,5 +21,7 @@ $PY scripts/robust.py xi_data > /dev/null               # HAC robustness, depth-
 $PY scripts/signal_study.py xi_data                     # Section 8: forecasting
 $PY scripts/execution_study.py xi_data                  # Section 9: execution replay
 $PY -m ofi_lab.report --fills outputs/sim_fills.csv --out outputs/tca_report.html \
-    --group strategy --title "Execution replay, 12:45-15:55, 21 June 2012"   # Section 10
+    --group strategy --title "Execution replay, 12:45-15:55, 21 June 2012" \
+    --db outputs/tca.sqlite --date 2012-06-21 --xlsx outputs/tca_report.xlsx   # Section 10
+$PY scripts/check_tooling.py > /dev/null   # SQL vs Python, Excel vs SQL, API round trip
 echo "All results written to outputs/"
